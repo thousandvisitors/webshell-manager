@@ -19,6 +19,7 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, 'config.json')
 DEFAULT_CONFIG = {
     'listener_port': 4444,
     'listener_host': '0.0.0.0',
+    'auth_key': '',
 }
 
 
@@ -34,7 +35,8 @@ def load_config():
     """加载配置"""
     ensure_config()
     try:
-        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+        # utf-8-sig：兼容带 BOM 的 UTF-8（Windows 记事本/PowerShell 5.1 常见）
+        with open(CONFIG_FILE, 'r', encoding='utf-8-sig') as f:
             cfg = json.load(f)
             # 合并默认值
             merged = {**DEFAULT_CONFIG, **cfg}

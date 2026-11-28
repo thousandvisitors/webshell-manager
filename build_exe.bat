@@ -1,6 +1,10 @@
 @echo off
 REM build_exe.bat - 一键打包 client 和 server 的 exe
 REM 需要先安装 PyInstaller: pip install pyinstaller
+REM
+REM 注意：--onefile 的单文件包在部分 Windows 11 + Defender 环境下会被静默杀掉
+REM       （双击没反应、目录里连日志都没有）。遇到这种情况把下面的
+REM       --onefile 改成 --onedir，产物会变成一个文件夹，运行其中的 exe。
 
 echo ========================================
 echo  WebShell Manager - EXE Build Script

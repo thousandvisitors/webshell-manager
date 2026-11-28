@@ -8,3 +8,7 @@ __pycache__/
 
 # Runtime data
 data/
+
+# 服务端运行时配置与日志（模板见 server/config.example.json）
+server/config.json
+*.log

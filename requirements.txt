@@ -1,2 +1,5 @@
-requests>=2.20.0
-urllib3>=1.24.0
+# 运行时依赖标准库；加密通道需要 cryptography（认证用的 HMAC 本身只用标准库）
+cryptography>=41.0
+
+# 打包 EXE 时需要：
+pyinstaller>=6.0

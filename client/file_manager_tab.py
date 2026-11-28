@@ -290,7 +290,7 @@ class FileManagerTab(ttk.Frame):
             return
 
         self._set_status(f'正在下载: {name}...')
-        run_async(self._do_download, self._on_download_done, full_path, save_path, name)
+        run_async(self._do_download, self._on_download_done, full_path, save_path)
 
     def _do_download(self, remote_path, local_path):
         """执行下载"""
@@ -318,13 +318,16 @@ class FileManagerTab(ttk.Frame):
         remote_path = self.current_path.rstrip('/') + '/' + filename
 
         self._set_status(f'正在上传: {filename}...')
-        run_async(self._do_upload, self._on_upload_done, local_path, remote_path, filename)
+        run_async(self._do_upload, self._on_upload_done, local_path, remote_path)
 
     def _do_upload(self, local_path, remote_path):
-        """执行上传"""
+        """执行上传（在后台线程里跑，失败要抛异常，回调才知道失败）"""
         with open(local_path, 'rb') as f:
             content = f.read()
-        return self.client.upload_file(remote_path, content)
+        resp = self.client.upload_file(remote_path, content)
+        if not isinstance(resp, dict) or resp.get('status') != 'ok':
+            raise Exception((resp or {}).get('msg', '上传失败'))
+        return remote_path
 
     def _on_upload_done(self, success, result):
         if success:
@@ -345,7 +348,11 @@ class FileManagerTab(ttk.Frame):
             return
 
         self._set_status(f'正在读取: {name}...')
-        run_async(self.client.read_file, self._on_read_done, full_path, name, full_path)
+        run_async(self._do_read, self._on_read_done, full_path, name)
+
+    def _do_read(self, remote_path, name):
+        """读取远端文件，返回 (内容, 文件名, 远端路径) —— 与 _on_read_done 的解包顺序一致"""
+        return (self.client.read_file(remote_path), name, remote_path)
 
     def _on_read_done(self, success, result):
         if success:
@@ -396,8 +403,15 @@ class FileManagerTab(ttk.Frame):
         """保存编辑的文件"""
         content = text_widget.get('1.0', 'end-1c')
         self._set_status(f'正在保存: {full_path}...')
-        run_async(self.client.save_file, lambda s, r: self._on_save_done(s, r, editor),
+        run_async(self._do_save, lambda s, r: self._on_save_done(s, r, editor),
                   full_path, content)
+
+    def _do_save(self, remote_path, content):
+        """保存远端文件（失败抛异常，避免界面误报成功）"""
+        resp = self.client.save_file(remote_path, content)
+        if not isinstance(resp, dict) or resp.get('status') != 'ok':
+            raise Exception((resp or {}).get('msg', '保存失败'))
+        return remote_path
 
     def _on_save_done(self, success, result, editor):
         if success:
@@ -471,7 +485,9 @@ class FileManagerTab(ttk.Frame):
             return
 
         self._set_status(f'正在删除: {name}...')
-        run_async(self.client.delete_path, self._on_delete_done, full_path, name)
+        run_async(self.client.delete_path,
+                  lambda ok, res: self._on_delete_done(ok, res, name),
+                  full_path)
 
     def _on_delete_done(self, success, result, name):
         if success:

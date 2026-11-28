@@ -4,14 +4,30 @@
 自动接受反向连接，实时显示上线Shell
 """
 
+import os
+import socket
+import subprocess
+import sys
 import tkinter as tk
 from tkinter import ttk, messagebox
+
+import ui_queue
+import wsm_protocol as proto
 from theme import COLORS, FONTS, SIZES
-from config import load_config, save_config
-from tcp_server import TCPListener
+from config import load_config, save_config, CONFIG_DIR, CONFIG_FILE
+from tcp_server import TCPListener, set_log_path, log as tcp_log
 from shell_client import ShellClient, run_async
 from terminal_tab import TerminalTab
 from file_manager_tab import FileManagerTab
+
+
+def platform_windows():
+    return sys.platform.startswith('win')
+
+
+def local_ips():
+    from tcp_server import local_bind_addresses
+    return local_bind_addresses()
 
 
 class MainWindow:
@@ -31,10 +47,15 @@ class MainWindow:
         # TCP监听器
         self.listener = None
 
+        # 日志（排查“客户端连不上/连上不显示”时先看这里）
+        self.log_file = os.path.join(CONFIG_DIR, 'listener.log')
+        set_log_path(self.log_file)
+
         # 初始化
         self._init_styles()
         self._build_menu()
         self._build_ui()
+        ui_queue.start(self.root)   # 主线程启动的轮询泵，后台线程只往队列里投递
         self._start_listener()
 
         # 窗口关闭时清理
@@ -75,6 +96,16 @@ class MainWindow:
         listen_menu.add_separator()
         listen_menu.add_command(label='退出', command=self._on_close)
         menubar.add_cascade(label='监听', menu=listen_menu)
+
+        # 诊断菜单
+        diag_menu = tk.Menu(menubar, tearoff=0, bg=COLORS['bg_panel'], fg=COLORS['text_primary'],
+                            activebackground=COLORS['bg_hover'], activeforeground=COLORS['accent'],
+                            relief='flat', bd=0, font=FONTS['default'])
+        diag_menu.add_command(label='监听自检', command=self._self_test)
+        diag_menu.add_command(label='认证密钥…', command=self._manage_auth_key)
+        diag_menu.add_command(label='打开日志目录', command=self._open_log_dir)
+        diag_menu.add_command(label='复制监听信息', command=self._copy_listener_info)
+        menubar.add_cascade(label='诊断', menu=diag_menu)
 
         # 帮助菜单
         help_menu = tk.Menu(menubar, tearoff=0, bg=COLORS['bg_panel'], fg=COLORS['text_primary'],
@@ -201,7 +232,7 @@ class MainWindow:
                  fg=COLORS['text_secondary'], font=FONTS['small'], anchor='w').pack(
             side='left', padx=12, pady=4)
 
-        tk.Label(status_bar, text='WebShell Manager v2.0 | 反向连接模式 | 仅供授权安全测试',
+        tk.Label(status_bar, text='WebShell Manager v2.2 | 反向连接模式 | 仅供授权安全测试',
                  bg=COLORS['bg_panel'], fg=COLORS['text_dim'], font=FONTS['small']).pack(
             side='right', padx=12, pady=4)
 
@@ -260,7 +291,8 @@ class MainWindow:
         self.listener = TCPListener(
             port=port,
             host=host,
-            on_shell_connected=self._on_shell_connected
+            on_shell_connected=self._on_shell_connected,
+            auth_key=self.config.get('auth_key', '')
         )
 
         try:
@@ -268,18 +300,61 @@ class MainWindow:
             addr = self.listener.get_listener_address()
             self.listener_status.set(f' 监听中: {addr}')
             self.status_dot.config(fg=COLORS['success'])
-            self._set_status(f'监听已启动 - {addr} | 等待Shell上线...')
+            tcp_log('[gui] %s' % self.listener.describe())
+            if self.listener.auth_key:
+                tcp_log('[auth] 已启用认证，密钥指纹 %s' % proto.fingerprint(self.listener.auth_key))
+                self._set_status(f'监听已启动 - {self.listener.describe()} | 已启用认证 | 等待Shell上线...')
+            else:
+                tcp_log('[warn] 未配置 auth_key：接受任何来源的明文连接')
+                self._set_status('⚠ 未启用认证（data/config.json 的 auth_key 为空）：'
+                                 '任何能连上该端口的人都能接入。建议设置 auth_key，两端一致。')
         except Exception as e:
+            tcp_log('[gui] 监听启动失败: %r' % (e,))
             self.listener_status.set(f' 监听失败: {e}')
             self.status_dot.config(fg=COLORS['error'])
             self._set_status(f'监听启动失败: {e}')
 
     def _restart_listener(self):
-        """重启监听"""
+        """重启监听（清掉旧连接和旧列表，避免重连后残留死条目）"""
         if self.listener:
             self.listener.stop()
+            self.listener = None
+        self._clear_shells()
         self._start_listener()
-        self._set_status('监听已重启')
+        if self.listener:
+            self._set_status(f'监听已重启 - {self.listener.get_listener_address()} | 等待Shell上线...')
+
+    def _clear_shells(self):
+        """清空 Shell 列表与右侧标签页"""
+        for shell in self.shells:
+            try:
+                shell.disconnect()
+            except Exception:
+                pass
+        self.shells = []
+        self.active_index = -1
+        try:
+            self.shell_tree.delete(*self.shell_tree.get_children())
+        except Exception:
+            pass
+        self.count_var.set('0')
+        self.info_label.config(text=' 等待Shell上线...', fg=COLORS['text_secondary'])
+        self.info_os.config(text='')
+        self._reset_tabs()
+
+    def _reset_tabs(self):
+        """把右侧两个标签页恢复成占位状态"""
+        for attr in ('terminal_tab', 'file_tab',
+                     'placeholder_terminal', 'placeholder_file'):
+            tab = getattr(self, attr, None)
+            if tab is not None:
+                try:
+                    self.notebook.forget(tab)
+                    tab.destroy()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        self._create_placeholder_tabs()
 
     def _change_port(self):
         """修改监听端口"""
@@ -323,24 +398,34 @@ class MainWindow:
     # ============== Shell连接管理 ==============
 
     def _on_shell_connected(self, client):
-        """新Shell上线回调（在TCP线程中调用，需转发到主线程）"""
-        self.root.after(0, lambda: self._add_shell_to_list(client))
+        """新Shell上线回调（在TCP线程中调用）——只投递，绝不直接碰Tk控件"""
+        ui_queue.post(self._add_shell_to_list, client)
+
+    def _refresh_shell_tree(self):
+        """按 self.shells 重建左侧列表，保证序号和 iid 一致"""
+        try:
+            self.shell_tree.delete(*self.shell_tree.get_children())
+        except Exception:
+            pass
+        for i, client in enumerate(self.shells):
+            info = client.server_info
+            addr = f'{client.addr[0]}:{client.addr[1]}' if client.is_connected else '已断开'
+            self.shell_tree.insert('', 'end', iid=str(i),
+                                   text=f' {info.get("hostname", "unknown")}',
+                                   values=(addr,),
+                                   tags=(str(i),))
+        self.count_var.set(str(len(self.shells)))
 
     def _add_shell_to_list(self, client):
         """将新上线的Shell添加到列表"""
+        # 先清掉已经断开的旧条目（重连时不会堆一堆死连接）
+        self.shells = [c for c in self.shells if c.is_connected]
+        self.shells.append(client)
+        self._refresh_shell_tree()
+
         info = client.server_info
         hostname = info.get('hostname', 'unknown')
         addr = f'{client.addr[0]}:{client.addr[1]}'
-
-        index = len(self.shells)
-        self.shells.append(client)
-
-        self.shell_tree.insert('', 'end', iid=str(index),
-                               text=f' {hostname}',
-                               values=(addr,),
-                               tags=(str(index),))
-
-        self.count_var.set(str(len(self.shells)))
         self._set_status(f'新Shell上线: {hostname} ({addr}) | 共 {len(self.shells)} 个连接')
 
         # 如果是第一个Shell，自动连接
@@ -412,8 +497,89 @@ class MainWindow:
         index = int(selection[0])
         if index < len(self.shells):
             self.shells[index].disconnect()
-            self.shell_tree.set(str(index), 'addr', '已断开')
+            self._refresh_shell_tree()
             self._set_status(f'已断开Shell #{index}')
+
+    # ============== 诊断 ==============
+
+    def _self_test(self):
+        """本机回环自检：验证监听端口真的能 accept（不依赖服务端）"""
+        if not self.listener or not self.listener.running:
+            messagebox.showerror('自检', '监听未启动，请先检查监听状态')
+            return
+        port = self.listener.bind_port or self.listener.port
+        sock = None
+        try:
+            sock = socket.create_connection(('127.0.0.1', port), timeout=5)
+            proto.send_plain(sock, {'type': 'probe'})
+            ack = proto.recv_plain(sock)
+        except Exception as e:
+            messagebox.showerror('自检', f'连接 127.0.0.1:{port} 失败：\n{e}')
+            return
+        finally:
+            if sock:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        if ack and ack.get('type') == 'probe_ack':
+            messagebox.showinfo(
+                '自检',
+                f'监听正常：127.0.0.1:{port} 可以接受连接。\n\n'
+                f'如果服务端仍不上线，问题就在服务端一侧：\n'
+                f'1) 服务端 exe/脚本 旁边的 config.json 里 listener_host 是否为公网 IP\n'
+                f'2) 看服务端目录下的 reverse_client.log，里面会写失败原因\n'
+                f'3) 服务端连不上时会提示 拒绝/超时/解析失败')
+        else:
+            messagebox.showwarning('自检', f'能连上 127.0.0.1:{port}，但没有收到应答：{ack!r}')
+
+    def _manage_auth_key(self):
+        """生成/更换认证密钥（解决“任何能连上端口的人都能接入”）"""
+        key = self.config.get('auth_key', '')
+        if key:
+            keep = messagebox.askyesno(
+                '认证密钥',
+                '当前已启用认证。\n\n密钥指纹: %s\n密钥:\n%s\n\n'
+                '要生成一个新密钥吗？\n（生成后旧客户端会连不上，需要把新密钥写进服务端 config.json）'
+                % (proto.fingerprint(key), key))
+            if not keep:
+                return
+        new_key = proto.generate_key()
+        self.config['auth_key'] = new_key
+        save_config(self.config)
+        self._restart_listener()
+        messagebox.showinfo(
+            '认证密钥已生成',
+            '请把下面这行加到服务端的 config.json 里（两端的值必须完全一致）：\n\n'
+            '"auth_key": "%s"\n\n'
+            '然后重启服务端。\n\n'
+            '配置文件: %s' % (new_key, CONFIG_FILE))
+
+    def _open_log_dir(self):
+        """打开日志目录"""
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            if platform_windows():
+                os.startfile(CONFIG_DIR)
+            else:
+                subprocess.Popen(['xdg-open', CONFIG_DIR])
+        except Exception as e:
+            messagebox.showerror('打开失败', f'{e}\n\n日志目录：{CONFIG_DIR}')
+
+    def _copy_listener_info(self):
+        """把监听信息复制到剪贴板，方便发给别人排查"""
+        lines = [
+            'WebShell Manager - 监听端信息',
+            f'监听地址: {self.listener.get_listener_address() if self.listener else "未启动"}',
+            f'配置: host={self.config.get("listener_host")} port={self.config.get("listener_port")}',
+            f'认证: {"启用 指纹 " + proto.fingerprint(self.config.get("auth_key", "")) if self.config.get("auth_key") else "未启用"}',
+            f'本机 IPv4: {", ".join(local_ips()) or "(取不到)"}',
+            f'日志: {self.log_file}',
+        ]
+        self.root.clipboard_clear()
+        self.root.clipboard_append('\n'.join(lines))
+        self._set_status('监听信息已复制到剪贴板')
 
     def _show_about(self):
         """关于对话框"""
@@ -426,7 +592,7 @@ class MainWindow:
 
         tk.Label(about, text='WebShell Manager', bg=COLORS['bg_deep'],
                  fg=COLORS['accent'], font=('Microsoft YaHei UI', 16, 'bold')).pack(pady=(24, 8))
-        tk.Label(about, text='Version 2.0 - 反向连接模式', bg=COLORS['bg_deep'],
+        tk.Label(about, text='Version 2.2 - 反向连接模式', bg=COLORS['bg_deep'],
                  fg=COLORS['text_secondary'], font=FONTS['default']).pack(pady=2)
 
         sep = tk.Frame(about, bg=COLORS['border'], height=1, width=320)

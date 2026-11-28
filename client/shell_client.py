@@ -14,8 +14,9 @@ from tcp_server import send_msg, recv_msg
 class ShellClient:
     """基于TCP持久连接的Shell客户端"""
 
-    def __init__(self, sock, addr, server_info):
-        self.sock = sock
+    def __init__(self, chan, addr, server_info):
+        self.chan = chan
+        self.sock = chan.sock          # 兼容旧代码里对 .sock 的引用
         self.addr = addr
         self.server_info = server_info
         self.encoding = 'UTF-8'
@@ -26,17 +27,21 @@ class ShellClient:
     def is_connected(self):
         return self._connected
 
+    @property
+    def encrypted(self):
+        return getattr(self.chan, 'encrypted', False)
+
     def _send_cmd(self, cmd):
-        """发送命令并等待响应"""
+        """发送命令并等待响应（走认证后的通道，可能是加密的）"""
         with self._lock:
             try:
-                send_msg(self.sock, cmd)
-                resp = recv_msg(self.sock)
+                self.chan.send(cmd)
+                resp = self.chan.recv()
                 if resp is None:
                     self._connected = False
                     raise Exception('连接已断开')
                 return resp
-            except Exception as e:
+            except Exception:
                 self._connected = False
                 raise
 
@@ -177,17 +182,26 @@ class ShellClient:
             pass
 
 
+def _dispatch(callback, success, result):
+    """回调必须回到 Tk 主线程执行，否则会随机报 main thread is not in main loop"""
+    try:
+        from ui_queue import post
+        post(callback, success, result)
+    except Exception:
+        callback(success, result)
+
+
 def run_async(func, callback, *args):
     """
-    在后台线程执行操作，完成后回调
+    在后台线程执行操作，完成后把回调投递回主线程
     callback(success: bool, result)
     """
     def wrapper():
         try:
             result = func(*args)
-            callback(True, result)
+            _dispatch(callback, True, result)
         except Exception as e:
-            callback(False, str(e))
+            _dispatch(callback, False, str(e))
 
     t = threading.Thread(target=wrapper, daemon=True)
     t.start()

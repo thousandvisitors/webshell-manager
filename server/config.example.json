@@ -1,0 +1,7 @@
+{
+  "_note": "复制成 config.json 再改。auth_key 与监听端完全一致才会认证通过；留空则是明文模式（仅限隔离实验）。",
+  "listener_host": "你的服务器公网IP",
+  "listener_port": 4444,
+  "reconnect_interval": 10,
+  "auth_key": ""
+}
